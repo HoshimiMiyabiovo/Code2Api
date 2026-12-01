@@ -13,6 +13,8 @@ export interface HealthSnapshot {
   latencyMs?: number;
   error?: string;
   detail?: string;
+  /** 结论已超过有效期，已按「未探测」处理。 */
+  stale?: boolean;
 }
 
 export interface QuotaSnapshot {
@@ -89,6 +91,56 @@ function quotaAuthHeader(provider: OpenAIProviderConfig, key: string): Record<st
     : { 'x-api-key': key };
 }
 
+/**
+ * 按上一批的限流比例收缩下一批探测并发：
+ * ≥75% → 1/4，≥50% → 1/2，≥25% → 3/4，更低不收缩；不低于下限。
+ */
+export function adaptiveProbeBatch(
+  base: number,
+  remaining: number,
+  throttleRatio: number,
+  minBatch: number,
+): number {
+  if (remaining <= 0) return 0;
+  const max = Math.max(1, Math.min(base, remaining));
+  const min = Math.max(1, Math.min(minBatch, max));
+  if (throttleRatio <= 0) return max;
+  const factor =
+    throttleRatio >= 0.75 ? 0.25 : throttleRatio >= 0.5 ? 0.5 : throttleRatio >= 0.25 ? 0.75 : 1;
+  return Math.max(min, Math.min(max, Math.floor(max * factor)));
+}
+
+/** 按批执行 worker，返回各批实际大小；worker 返回 true 表示被限流。 */
+export async function runAdaptiveBatches<T>(
+  items: T[],
+  options: { adaptive: boolean; base: number; minBatch: number },
+  worker: (item: T) => Promise<boolean>,
+): Promise<number[]> {
+  const batches: number[] = [];
+  if (!options.adaptive) {
+    if (items.length > 0) batches.push(items.length);
+    await Promise.all(items.map((item) => worker(item)));
+    return batches;
+  }
+  let index = 0;
+  let ratio = 0;
+  while (index < items.length) {
+    const size = adaptiveProbeBatch(
+      options.base,
+      items.length - index,
+      ratio,
+      options.minBatch,
+    );
+    if (size <= 0) break;
+    const slice = items.slice(index, index + size);
+    batches.push(slice.length);
+    const results = await Promise.all(slice.map((item) => worker(item)));
+    ratio = results.filter(Boolean).length / slice.length;
+    index += slice.length;
+  }
+  return batches;
+}
+
 export class PoolSupervisor {
   private registry: Registry | null = null;
   private config: ResolvedConfig | null = null;
@@ -102,11 +154,13 @@ export class PoolSupervisor {
   private readonly lastKeepaliveAt = new Map<string, number>();
   private startedAt = 0;
 
+  constructor(private readonly now: () => number = Date.now) {}
+
   start(registry: Registry, config: ResolvedConfig): void {
     this.stop();
     this.registry = registry;
     this.config = config;
-    this.startedAt = Date.now();
+    this.startedAt = this.now();
     const healthConfig = config.health;
     if (healthConfig.enabled) {
       this.healthTimer = setInterval(() => {
@@ -135,55 +189,88 @@ export class PoolSupervisor {
     this.config = null;
   }
 
+  private fresh(checkedAt: number | undefined): boolean {
+    if (checkedAt === undefined) return false;
+    // 时钟回拨（结论时间在未来）按新鲜处理，避免刚写入的结论立刻过期。
+    if (checkedAt > this.now()) return true;
+    const ttl = this.config?.health.conclusionTtlMs ?? 600000;
+    return this.now() - checkedAt < ttl;
+  }
+
   snapshot(providerId: string): ProviderMonitorSnapshot {
+    const health = this.health.get(providerId);
+    const healthFresh = health !== undefined && this.fresh(health.checkedAt);
+    const quota = this.quota.get(providerId);
     return {
-      health: this.health.get(providerId) ?? {
-        status: 'unknown',
-        checkedAt: this.startedAt,
-      },
-      quota: this.quota.get(providerId) ?? null,
+      health: healthFresh
+        ? health
+        : {
+            status: 'unknown',
+            checkedAt: health?.checkedAt ?? this.startedAt,
+            stale: health !== undefined,
+          },
+      quota: quota && this.fresh(quota.checkedAt) ? quota : null,
       keepalive: this.keepalive.get(providerId) ?? null,
     };
   }
 
   isExhausted(providerId: string): boolean {
     const snapshot = this.quota.get(providerId);
-    if (!snapshot || snapshot.remainingPercent === undefined) return false;
+    if (!snapshot || !this.fresh(snapshot.checkedAt)) return false;
+    if (snapshot.remainingPercent === undefined) return false;
     if (snapshot.remainingPercent > 0) return false;
-    if (snapshot.resetAt !== undefined && snapshot.resetAt <= Date.now()) return false;
+    if (snapshot.resetAt !== undefined && snapshot.resetAt <= this.now()) return false;
     return true;
   }
 
   retryAfterSeconds(providerId: string): number | undefined {
     const snapshot = this.quota.get(providerId);
-    if (!snapshot?.resetAt) return undefined;
-    return Math.max(1, Math.ceil((snapshot.resetAt - Date.now()) / 1000));
+    if (!snapshot?.resetAt || !this.fresh(snapshot.checkedAt)) return undefined;
+    return Math.max(1, Math.ceil((snapshot.resetAt - this.now()) / 1000));
   }
 
   async probeAll(): Promise<void> {
-    await Promise.all([this.probeHealthAll(), this.probeQuotaAll()]);
+    await this.probeHealthAll();
+    await this.probeQuotaAll();
+  }
+
+  private async runBatched<T>(
+    items: T[],
+    worker: (item: T) => Promise<boolean>,
+  ): Promise<void> {
+    const health = this.config?.health;
+    await runAdaptiveBatches(
+      items,
+      health
+        ? {
+            adaptive: health.adaptiveBatch,
+            base: health.batchSize,
+            minBatch: health.minBatchSize,
+          }
+        : { adaptive: false, base: 1, minBatch: 1 },
+      worker,
+    );
   }
 
   async probeHealthAll(): Promise<void> {
     if (!this.registry || !this.config?.health.enabled) return;
-    await Promise.all(
-      this.registry.providers.map((provider) => this.probeHealth(provider)),
-    );
+    await this.runBatched(this.registry.providers, (provider) => this.probeHealth(provider));
   }
 
-  private async probeHealth(provider: ProviderRuntime): Promise<void> {
+  private async probeHealth(provider: ProviderRuntime): Promise<boolean> {
     const started = performance.now();
+    const now = this.now();
     if (!provider.enabled) {
       this.health.set(provider.id, {
         status: 'skipped',
-        checkedAt: Date.now(),
+        checkedAt: now,
         detail: '已禁用',
       });
-      return;
+      return false;
     }
     if (provider.type === 'mock') {
-      this.health.set(provider.id, { status: 'healthy', checkedAt: Date.now(), latencyMs: 0 });
-      return;
+      this.health.set(provider.id, { status: 'healthy', checkedAt: now, latencyMs: 0 });
+      return false;
     }
     if (provider.type === 'opencode' || provider.type === 'zcode' || provider.type === 'qoder') {
       const adapter = provider.adapter as {
@@ -191,48 +278,48 @@ export class PoolSupervisor {
       };
       const worker = adapter.workerSnapshot?.();
       if (!worker) {
-        this.health.set(provider.id, { status: 'unknown', checkedAt: Date.now() });
-        return;
+        this.health.set(provider.id, { status: 'unknown', checkedAt: now });
+        return false;
       }
       if (worker.state === 'ready') {
         this.health.set(provider.id, {
           status: 'healthy',
-          checkedAt: Date.now(),
+          checkedAt: now,
           detail: 'worker ready',
         });
       } else if (worker.state === 'error' || worker.state === 'stopped') {
         this.health.set(provider.id, {
           status: 'unhealthy',
-          checkedAt: Date.now(),
+          checkedAt: now,
           error: worker.lastError ?? worker.state,
         });
       } else {
         this.health.set(provider.id, {
           status: 'unknown',
-          checkedAt: Date.now(),
+          checkedAt: now,
           detail: worker.state,
         });
       }
-      return;
+      return false;
     }
     const config = provider.config as OpenAIProviderConfig;
     const key = provider.keys.attemptOrder()[0];
     if (!key || key.key === null) {
       this.health.set(provider.id, {
         status: 'skipped',
-        checkedAt: Date.now(),
+        checkedAt: now,
         detail: '无可用密钥',
       });
-      return;
+      return false;
     }
     try {
       if (typeof provider.adapter.listModels !== 'function') {
         this.health.set(provider.id, {
           status: 'unknown',
-          checkedAt: Date.now(),
+          checkedAt: now,
           detail: '适配器不支持探活',
         });
-        return;
+        return false;
       }
       const models = await provider.adapter.listModels(
         key.key,
@@ -240,51 +327,54 @@ export class PoolSupervisor {
       );
       this.health.set(provider.id, {
         status: 'healthy',
-        checkedAt: Date.now(),
+        checkedAt: this.now(),
         latencyMs: Math.round(performance.now() - started),
         detail: `${models.length} 个模型`,
       });
+      return false;
     } catch (error) {
       this.health.set(provider.id, {
         status: 'unhealthy',
-        checkedAt: Date.now(),
+        checkedAt: this.now(),
         latencyMs: Math.round(performance.now() - started),
         error: (error as Error).message,
       });
+      return error instanceof UpstreamError && error.category === 'rate_limit';
     }
   }
 
   async probeQuotaAll(): Promise<void> {
     if (!this.registry) return;
-    const now = Date.now();
-    await Promise.all(
-      this.registry.providers
-        .filter((provider) => provider.config.type === 'openai-compatible')
-        .map(async (provider) => {
-          const config = provider.config as OpenAIProviderConfig;
-          const quotaConfig = config.quota;
-          if (!quotaConfig?.enabled) return;
-          const last = this.lastQuotaAt.get(provider.id) ?? 0;
-          if (now - last < quotaConfig.intervalMs) return;
-          this.lastQuotaAt.set(provider.id, now);
-          await this.probeQuota(provider, config, quotaConfig);
-        }),
-    );
+    const now = this.now();
+    const due = this.registry.providers.filter((provider) => {
+      if (provider.config.type !== 'openai-compatible') return false;
+      const quotaConfig = (provider.config as OpenAIProviderConfig).quota;
+      if (!quotaConfig?.enabled) return false;
+      const last = this.lastQuotaAt.get(provider.id) ?? 0;
+      return now - last >= quotaConfig.intervalMs;
+    });
+    await this.runBatched(due, (provider) => {
+      const config = provider.config as OpenAIProviderConfig;
+      const quotaConfig = config.quota;
+      if (!quotaConfig) return Promise.resolve(false);
+      this.lastQuotaAt.set(provider.id, now);
+      return this.probeQuota(provider, config, quotaConfig);
+    });
   }
 
   private async probeQuota(
     provider: ProviderRuntime,
     providerConfig: OpenAIProviderConfig,
     quotaConfig: NonNullable<OpenAIProviderConfig['quota']>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const started = performance.now();
     const key = provider.keys.attemptOrder()[0];
     if (!key || key.key === null) {
       this.quota.set(provider.id, {
-        checkedAt: Date.now(),
+        checkedAt: this.now(),
         error: '无可用密钥',
       });
-      return;
+      return false;
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), quotaConfig.timeoutMs);
@@ -309,17 +399,18 @@ export class PoolSupervisor {
       if (!response.ok) {
         const retryAfter = response.headers.get('retry-after');
         const resetAt = retryAfter
-          ? Date.now() + Math.max(0, Number(retryAfter) || 0) * 1000
+          ? this.now() + Math.max(0, Number(retryAfter) || 0) * 1000
           : undefined;
+        const throttled = response.status === 402 || response.status === 429;
         this.quota.set(provider.id, {
-          checkedAt: Date.now(),
+          checkedAt: this.now(),
           latencyMs,
           httpStatus: response.status,
-          remainingPercent: response.status === 402 || response.status === 429 ? 0 : undefined,
+          remainingPercent: throttled ? 0 : undefined,
           resetAt,
           error: text.slice(0, 300) || `HTTP ${response.status}`,
         });
-        return;
+        return throttled;
       }
       const remainingRaw = quotaConfig.remainingPath
         ? getPath(json, quotaConfig.remainingPath)
@@ -348,22 +439,24 @@ export class PoolSupervisor {
       const remainingPercent = normalizePercent(remainingRaw);
       const resetAt = normalizeTimestamp(resetRaw);
       this.quota.set(provider.id, {
-        checkedAt: Date.now(),
+        checkedAt: this.now(),
         latencyMs,
         httpStatus: response.status,
         remainingPercent,
         resetAt:
           remainingPercent === 0 && resetAt === undefined
-            ? Date.now() + quotaConfig.intervalMs
+            ? this.now() + quotaConfig.intervalMs
             : resetAt,
         status: normalizeStatus(statusRaw),
       });
+      return false;
     } catch (error) {
       this.quota.set(provider.id, {
-        checkedAt: Date.now(),
+        checkedAt: this.now(),
         latencyMs: Math.round(performance.now() - started),
         error: (error as Error).message,
       });
+      return false;
     } finally {
       clearTimeout(timer);
     }
@@ -371,7 +464,7 @@ export class PoolSupervisor {
 
   async runKeepaliveAll(force = false): Promise<void> {
     if (!this.registry) return;
-    const now = Date.now();
+    const now = this.now();
     await Promise.all(
       this.registry.providers.map(async (provider) => {
         if (provider.config.type !== 'openai-compatible') return;
@@ -419,7 +512,7 @@ export class PoolSupervisor {
       });
       provider.keys.markSuccess(key);
       this.keepalive.set(provider.id, {
-        lastAt: Date.now(),
+        lastAt: this.now(),
         ok: true,
         latencyMs: Math.round(performance.now() - started),
       });
@@ -443,7 +536,7 @@ export class PoolSupervisor {
         upErr.retryAfterMs,
       );
       this.keepalive.set(provider.id, {
-        lastAt: Date.now(),
+        lastAt: this.now(),
         ok: false,
         latencyMs: Math.round(performance.now() - started),
         error: upErr.message,

@@ -170,6 +170,13 @@ export async function createGateway(
       );
       log.info('重试配置已热加载');
     },
+    applyHealthConfig: (next: ResolvedConfig) => {
+      ctx.config = next;
+      privacyConfigRef = next;
+      supervisor.start(ctx.registry, next);
+      void supervisor.probeHealthAll();
+      log.info('探活配置已热加载');
+    },
   };
 
   const app = Fastify({

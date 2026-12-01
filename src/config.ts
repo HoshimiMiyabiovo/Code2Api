@@ -92,6 +92,14 @@ export interface HealthConfig {
   enabled: boolean;
   intervalMs: number;
   timeoutMs: number;
+  /** 健康 / 额度探测结论的有效期；过期读作「未探测」，不再参与路由判断。 */
+  conclusionTtlMs: number;
+  /** 按上一批的限流比例自适应收缩探测并发。 */
+  adaptiveBatch: boolean;
+  /** 单批探测并发上限。 */
+  batchSize: number;
+  /** 自适应收缩后的并发下限。 */
+  minBatchSize: number;
 }
 
 export interface OpenAIProviderConfig extends ProviderBase {
@@ -235,6 +243,14 @@ export interface CooldownConfig {
 
 export type RetryCategory = 'rate_limit' | 'server' | 'timeout' | 'network' | 'empty_stream';
 
+export interface StreamContinuationConfig {
+  enabled: boolean;
+  /** 单个请求最多续写几次。 */
+  maxContinuations: number;
+  /** 续写流与已输出文本的重合检测窗口（字符）。 */
+  overlapWindow: number;
+}
+
 export interface RetryPolicyConfig {
   enabled: boolean;
   maxRetries: number;
@@ -244,6 +260,7 @@ export interface RetryPolicyConfig {
   retryOn: RetryCategory[];
   respectRetryAfter: boolean;
   maxTotalWaitMs: number;
+  streamContinuation: StreamContinuationConfig;
 }
 
 /** 隐私守卫：出站令牌化 / 审计，入站还原。默认 off，不影响现有行为。 */
@@ -561,6 +578,13 @@ const retrySchema = z
     retry_on: z.array(z.enum(RETRY_CATEGORIES)).default([...RETRY_CATEGORIES]),
     respect_retry_after: z.boolean().default(true),
     max_total_wait_ms: z.number().int().positive().default(120000),
+    stream_continuation: z
+      .object({
+        enabled: z.boolean().default(true),
+        max_continuations: z.number().int().min(0).max(5).default(2),
+        overlap_window: z.number().int().min(0).max(8192).default(512),
+      })
+      .default({}),
   })
   .default({});
 
@@ -637,6 +661,10 @@ const configSchema = z.object({
       enabled: z.boolean().default(true),
       interval_ms: z.number().int().positive().default(300000),
       timeout_ms: z.number().int().positive().default(10000),
+      conclusion_ttl_ms: z.number().int().positive().default(600000),
+      adaptive_batch: z.boolean().default(true),
+      batch_size: z.number().int().min(1).max(32).default(4),
+      min_batch_size: z.number().int().min(1).max(32).default(1),
     })
     .default({}),
   privacy: privacySchema,
@@ -905,6 +933,11 @@ export function parseConfig(raw: unknown): ResolvedConfig {
         retryOn: [...cfg.routing.retry.retry_on],
         respectRetryAfter: cfg.routing.retry.respect_retry_after,
         maxTotalWaitMs: cfg.routing.retry.max_total_wait_ms,
+        streamContinuation: {
+          enabled: cfg.routing.retry.stream_continuation.enabled,
+          maxContinuations: cfg.routing.retry.stream_continuation.max_continuations,
+          overlapWindow: cfg.routing.retry.stream_continuation.overlap_window,
+        },
       },
       cooldowns: {
         authMs: cfg.routing.cooldowns.auth_ms,
@@ -928,6 +961,10 @@ export function parseConfig(raw: unknown): ResolvedConfig {
       enabled: cfg.health.enabled,
       intervalMs: cfg.health.interval_ms,
       timeoutMs: cfg.health.timeout_ms,
+      conclusionTtlMs: cfg.health.conclusion_ttl_ms,
+      adaptiveBatch: cfg.health.adaptive_batch,
+      batchSize: cfg.health.batch_size,
+      minBatchSize: Math.min(cfg.health.min_batch_size, cfg.health.batch_size),
     },
     privacy: {
       mode: cfg.privacy.mode,

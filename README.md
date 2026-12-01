@@ -8,6 +8,7 @@ Code2Api 是一个只监听 `127.0.0.1` 的本地 AI 渠道网关：把 API-key 
 
 - **三套协议入口**：OpenAI Chat Completions、Anthropic Messages、OpenAI Responses；均支持流式与非流式，Chat/Messages/Responses 支持工具调用，Responses 支持 `previous_response_id` 延续上下文。
 - **渠道池与故障转移**：key 轮询、按 401/402/429/5xx/网络错误分级冷却、最大尝试次数、全局并发闸；单个请求可自动跨渠道/密钥重试。
+- **断流续写**：流式回答在上游中途断开时，把已输出文本通过内部工具调用带回上游续写，只向客户端补发新增内容；可在面板开关并限制次数（`routing.retry.stream_continuation`）。
 - **模型目录**：从 openai-compatible 上游 `/models` 与 opencode `/api/model` 自动同步；手工模型优先，支持别名/通配、黑名单、推理能力推断，并回填上下文窗口。
 - **opencode 任务级桥接**：长驻 worker（自动拉起或连接已有 `serve`）、会话亲和、账本增量去重、SSE 事件归一化、form/permission 挂起恢复、面板待处理提问。
 - **请求级工作区**：`x-code2api-workspace` 指定目标目录，受渠道 `workspace_roots` 白名单限制；会话首次创建时绑定，避免任务跑错项目。
@@ -120,7 +121,7 @@ OpenCode Go 示例：
 
 ## 监控与数据
 
-- 探活：定时探测 HTTP 渠道 `/models`。
+- 探活：定时探测 HTTP 渠道 `/models`；结论超过 `health.conclusion_ttl_ms` 后回到「未探测」，不再参与路由。探活/额度轮询按 `health.batch_size` 分批，并按上一批 429/402 比例自动收缩并发。
 - 额度：可按配置轮询渠道额度接口，并在面板展示剩余额度。
 - 保活：可配置闲置时段的小额调用，降低额度窗口重置风险。
 - 统计：请求、token、费用、延迟、首字节、错误均写入 SQLite；支持面板按时间范围查看。

@@ -225,6 +225,7 @@ function gatewayYaml(
   providerLines = '',
   idleMs?: number,
   retryEnabled?: boolean,
+  continuationEnabled = true,
 ): string {
   const timeouts =
     idleMs === undefined
@@ -234,12 +235,14 @@ function gatewayYaml(
       ttfb_ms: 5000
       idle_ms: ${idleMs}
       total_ms: 10000`;
+  const retryEnabledLine =
+    retryEnabled === undefined ? '' : `    enabled: ${retryEnabled}\n`;
   const retry =
-    retryEnabled === undefined
+    retryEnabled === undefined && continuationEnabled
       ? ''
       : `routing:
   retry:
-    enabled: ${retryEnabled}`;
+${retryEnabledLine}${continuationEnabled ? '' : '    stream_continuation:\n      enabled: false\n'}`;
   return `
 server:
   port: 0
@@ -592,7 +595,7 @@ test('流式解析：text/event-stream 头但 JSON 完整响应折叠为增量',
 
 test('流式截断：已输出内容后无终帧报错且不重放', async () => {
   const fake = await startFake({ streamMode: 'truncated' });
-  const harness = await startGateway(gatewayYaml(fake));
+  const harness = await startGateway(gatewayYaml(fake, '', undefined, undefined, false));
   try {
     const response = await postChat(harness, {}, {
       model: 'go-model',

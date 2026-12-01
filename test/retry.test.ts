@@ -319,6 +319,11 @@ test('重试设置可通过 admin API 保存并热加载', async () => {
         retryOn: ['rate_limit', 'server'],
         respectRetryAfter: true,
         maxTotalWaitMs: 60000,
+        streamContinuation: {
+          enabled: false,
+          maxContinuations: 1,
+          overlapWindow: 256,
+        },
       }),
     });
     assert.equal(save.status, 200);
@@ -327,6 +332,11 @@ test('重试设置可通过 admin API 保存并热加载', async () => {
     assert.equal(after.retry.maxRetries, 3);
     assert.deepEqual(after.retry.retryOn, ['rate_limit', 'server']);
     assert.equal(after.retry.maxTotalWaitMs, 60000);
+    assert.deepEqual(after.retry.streamContinuation, {
+      enabled: false,
+      maxContinuations: 1,
+      overlapWindow: 256,
+    });
   } finally {
     await harness.close();
     await fake.close();

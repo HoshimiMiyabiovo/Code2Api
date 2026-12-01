@@ -7,9 +7,13 @@ import { APP_VERSION } from '../config.js';
 import {
   buildProvider,
   deleteChannel,
+  parseChannelEnabledInput,
   parseChannelInput,
+  parseHealthInput,
   parsePrivacyInput,
   parseRetryInput,
+  setChannelEnabled,
+  updateHealthPolicy,
   updatePrivacyPolicy,
   updateRetryPolicy,
   upsertChannel,
@@ -517,6 +521,32 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: GatewayContext): 
     },
   );
 
+  // 列表页渠道开关：只改 enabled，不必回传完整渠道表单。
+  // 停用后 applyConfig 会关闭旧 registry，对应桥接进程（kilo/opencode/codearts 等）停止。
+  app.post(
+    '/admin/api/channels/:id/enabled',
+    { preHandler: adminGuard },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      if (!ctx.configPath) {
+        return reply.code(400).send({
+          error: { message: '当前服务未加载配置文件路径，无法编辑渠道', type: 'invalid_request_error' },
+        });
+      }
+      const { id } = request.params as { id?: string };
+      if (!id) {
+        return reply.code(400).send({ error: { message: '缺少渠道 id', type: 'invalid_request_error' } });
+      }
+      try {
+        const { enabled } = parseChannelEnabledInput(request.body);
+        const result = await setChannelEnabled(ctx.configPath, id, enabled);
+        await ctx.applyConfig(result.config);
+        return reply.send({ ok: true, enabled, warnings: result.warnings });
+      } catch (error) {
+        return channelError(reply, error);
+      }
+    },
+  );
+
   app.delete(
     '/admin/api/channels/:id',
     { preHandler: adminGuard },
@@ -749,6 +779,39 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: GatewayContext): 
         const input = parseRetryInput(request.body);
         const result = await updateRetryPolicy(ctx.configPath, input);
         ctx.applyRetryConfig(result.config);
+        return reply.send({ ok: true, warnings: result.warnings });
+      } catch (error) {
+        return channelError(reply, error);
+      }
+    },
+  );
+
+  app.get(
+    '/admin/api/health',
+    { preHandler: adminGuard },
+    async (_request: FastifyRequest, reply: FastifyReply) => {
+      return reply
+        .header('cache-control', 'no-store')
+        .send({
+          editable: Boolean(ctx.configPath),
+          health: ctx.config.health,
+        });
+    },
+  );
+
+  app.put(
+    '/admin/api/health',
+    { preHandler: adminGuard },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      if (!ctx.configPath) {
+        return reply.code(400).send({
+          error: { message: '当前服务未加载配置文件路径，无法编辑探活配置', type: 'invalid_request_error' },
+        });
+      }
+      try {
+        const input = parseHealthInput(request.body);
+        const result = await updateHealthPolicy(ctx.configPath, input);
+        ctx.applyHealthConfig(result.config);
         return reply.send({ ok: true, warnings: result.warnings });
       } catch (error) {
         return channelError(reply, error);

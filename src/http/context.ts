@@ -21,4 +21,5 @@ export interface GatewayContext {
   configPath?: string;
   applyConfig: (config: ResolvedConfig) => Promise<void>;
   applyRetryConfig: (config: ResolvedConfig) => void;
+  applyHealthConfig: (config: ResolvedConfig) => void;
 }

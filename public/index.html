@@ -81,6 +81,43 @@
             <div class="muted">重试类别</div>
             <div id="retry-categories" class="check-row"></div>
           </div>
+          <label class="check-row"><input id="retry-continuation" type="checkbox">断流续写（流式回答中断后从断点补全）</label>
+          <label>最多续写次数
+            <input id="retry-continuation-max" type="number" min="0" max="5" step="1">
+          </label>
+          <label>续写去重窗口（字符）
+            <input id="retry-continuation-window" type="number" min="0" max="8192" step="64">
+          </label>
+        </div>
+      </section>
+
+      <section class="panel" id="health-panel">
+        <div class="panel-head">
+          <h2>探活与可用性</h2>
+          <span class="muted">结论过期后回到「未探测」，不再参与路由；批量并发按限流比例自动收缩，保存后立即生效</span>
+          <div class="panel-actions">
+            <span id="health-note" class="muted"></span>
+            <button id="health-save" class="primary">保存探活设置</button>
+          </div>
+        </div>
+        <div class="form-grid" id="health-form">
+          <label class="check-row"><input id="health-enabled" type="checkbox">启用定时探活</label>
+          <label class="check-row"><input id="health-adaptive" type="checkbox">按限流比例自适应批量</label>
+          <label>探活间隔（毫秒）
+            <input id="health-interval" type="number" min="1000" max="86400000" step="1000">
+          </label>
+          <label>探活超时（毫秒）
+            <input id="health-timeout" type="number" min="100" max="600000" step="100">
+          </label>
+          <label>结论有效期（毫秒）
+            <input id="health-ttl" type="number" min="1000" max="86400000" step="1000">
+          </label>
+          <label>批量上限
+            <input id="health-batch" type="number" min="1" max="32" step="1">
+          </label>
+          <label>批量下限
+            <input id="health-min-batch" type="number" min="1" max="32" step="1">
+          </label>
         </div>
       </section>
 
@@ -182,6 +219,7 @@
                 <th>渠道</th>
                 <th>类型</th>
                 <th>状态</th>
+                <th>启用</th>
                 <th>接入地址</th>
                 <th>密钥</th>
                 <th>模型</th>

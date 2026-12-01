@@ -1570,6 +1570,54 @@ providers:
   }
 });
 
+test('渠道开关：列表停用立即生效，重新启用恢复路由', async () => {
+  const fake = new FakeOpenCode();
+  await fake.start();
+  const harness = await startGateway(configYaml(fake, 'allow'), fake.password);
+  const chat = () =>
+    fetch(`${harness.base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'oc-test',
+        messages: [{ role: 'user', content: 'switch hello' }],
+      }),
+    });
+  const toggle = (id: string, body: unknown) =>
+    fetch(`${harness.base}/admin/api/channels/${id}/enabled`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${harness.adminToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+  try {
+    assert.equal((await chat()).status, 200);
+
+    const off = await toggle('fake-oc', { enabled: false });
+    assert.equal(off.status, 200);
+    assert.equal((await off.json()).enabled, false);
+    const channels = await adminGet(harness, '/admin/api/channels');
+    assert.equal(channels.channels.find((c: any) => c.id === 'fake-oc').enabled, false);
+    const rejected = await chat();
+    assert.equal(rejected.status, 503);
+    assert.match(JSON.stringify(await rejected.json()), /均已禁用/);
+
+    const on = await toggle('fake-oc', { enabled: true });
+    assert.equal(on.status, 200);
+    const after = await adminGet(harness, '/admin/api/channels');
+    assert.equal(after.channels.find((c: any) => c.id === 'fake-oc').enabled, true);
+    assert.equal((await chat()).status, 200);
+
+    assert.equal((await toggle('missing-channel', { enabled: false })).status, 404);
+    assert.equal((await toggle('fake-oc', { enabled: 'yes' })).status, 400);
+  } finally {
+    await harness.close();
+    await fake.close();
+  }
+});
+
 test('opencode 推理等级：reasoning_effort 映射会话 variant 并可重置', async () => {
   const fake = new FakeOpenCode();
   await fake.start();

@@ -19,6 +19,8 @@
     collapsedModelGroups: new Set(),
     retryDirty: false,
     retryEditable: false,
+    healthDirty: false,
+    healthEditable: false,
     privacyDirty: false,
     privacyEditable: false,
   };
@@ -65,6 +67,18 @@
   const retryJitter = $('#retry-jitter');
   const retryTotal = $('#retry-total');
   const retryCategoriesEl = $('#retry-categories');
+  const retryContinuation = $('#retry-continuation');
+  const retryContinuationMax = $('#retry-continuation-max');
+  const retryContinuationWindow = $('#retry-continuation-window');
+  const healthNote = $('#health-note');
+  const healthSaveBtn = $('#health-save');
+  const healthEnabled = $('#health-enabled');
+  const healthAdaptive = $('#health-adaptive');
+  const healthInterval = $('#health-interval');
+  const healthTimeout = $('#health-timeout');
+  const healthTtl = $('#health-ttl');
+  const healthBatch = $('#health-batch');
+  const healthMinBatch = $('#health-min-batch');
   const privacyNote = $('#privacy-note');
   const privacySaveBtn = $('#privacy-save');
   const privacyMode = $('#privacy-mode');
@@ -437,7 +451,7 @@
     if (!state.channels.length) {
       const tr = el('tr');
       const cell = td('暂无渠道', 'empty');
-      cell.colSpan = 7;
+      cell.colSpan = 8;
       tr.append(cell);
       channelsBody.append(tr);
       return;
@@ -490,8 +504,9 @@
       const monitoring = provider.monitoring;
       if (monitoring) {
         const health = monitoring.health;
-        const healthLabel =
-          health.status === 'healthy'
+        const healthLabel = health.stale
+          ? '探活已过期'
+          : health.status === 'healthy'
             ? '探活正常'
             : health.status === 'unhealthy'
               ? '探活失败'
@@ -541,6 +556,24 @@
         }
       }
       tr.append(statusCell);
+
+      const toggleCell = el('td');
+      const toggleLabel = el('label', 'switch');
+      toggleLabel.title = state.channelsEditable
+        ? provider.enabled
+          ? `停用渠道 ${provider.id}`
+          : `启用渠道 ${provider.id}`
+        : '当前服务未加载配置文件路径，渠道只读';
+      const toggleInput = el('input');
+      toggleInput.type = 'checkbox';
+      toggleInput.checked = Boolean(provider.enabled);
+      toggleInput.disabled = !state.channelsEditable;
+      toggleInput.dataset.channelAction = 'toggle';
+      toggleInput.dataset.channelId = provider.id;
+      toggleInput.setAttribute('aria-label', `启用渠道 ${provider.id}`);
+      toggleLabel.append(toggleInput, el('span', 'switch-track'));
+      toggleCell.append(toggleLabel);
+      tr.append(toggleCell);
 
       const baseUrl =
         provider.baseUrl ||
@@ -1900,6 +1933,41 @@
     }
   }
 
+  async function toggleChannelEnabled(id, enabled, input) {
+    input.disabled = true;
+    try {
+      const response = await fetch(`/admin/api/channels/${encodeURIComponent(id)}/enabled`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${state.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ enabled }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (response.status === 401) {
+        setLoggedIn(false);
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(body?.error?.message || `操作失败（HTTP ${response.status}）`);
+      }
+      const channel = state.channels.find((item) => item.id === id);
+      const hasBridge = channel && (channel.opencode || channel.zcode || channel.qoder);
+      showToast(
+        enabled
+          ? `渠道 ${id} 已启用`
+          : `渠道 ${id} 已停用${hasBridge ? '，本地进程已停止' : ''}`,
+      );
+      await refresh();
+    } catch (error) {
+      input.checked = !enabled;
+      showToast(error.message);
+    } finally {
+      input.disabled = false;
+    }
+  }
+
   async function runMaintenance(path, successText) {
     try {
       const response = await fetch(path, {
@@ -1968,6 +2036,10 @@
     retryMaxDelay.value = String(retry.maxDelayMs ?? 10000);
     retryJitter.value = String(retry.jitterRatio ?? 0.1);
     retryTotal.value = String(retry.maxTotalWaitMs ?? 120000);
+    const continuation = retry.streamContinuation || {};
+    retryContinuation.checked = continuation.enabled !== false;
+    retryContinuationMax.value = String(continuation.maxContinuations ?? 2);
+    retryContinuationWindow.value = String(continuation.overlapWindow ?? 512);
     const selected = new Set(
       Array.isArray(retry.retryOn)
         ? retry.retryOn
@@ -2024,6 +2096,11 @@
         retryOn,
         respectRetryAfter: retryRespect.checked,
         maxTotalWaitMs: retryInt(retryTotal.value, '总等待上限', 1, 3600000),
+        streamContinuation: {
+          enabled: retryContinuation.checked,
+          maxContinuations: retryInt(retryContinuationMax.value, '续写次数', 0, 5),
+          overlapWindow: retryInt(retryContinuationWindow.value, '续写去重窗口', 0, 8192),
+        },
       };
       retrySaveBtn.disabled = true;
       const response = await fetch('/admin/api/retry', {
@@ -2049,6 +2126,69 @@
       showToast(error.message);
     } finally {
       retrySaveBtn.disabled = !state.retryEditable;
+    }
+  }
+
+  function renderHealth(data) {
+    state.healthEditable = data.editable !== false;
+    healthNote.textContent = state.healthEditable ? '' : '当前配置只读';
+    healthSaveBtn.disabled = !state.healthEditable;
+    if (state.healthDirty) return;
+    const health = data.health || {};
+    healthEnabled.checked = health.enabled !== false;
+    healthAdaptive.checked = health.adaptiveBatch !== false;
+    healthInterval.value = String(health.intervalMs ?? 300000);
+    healthTimeout.value = String(health.timeoutMs ?? 10000);
+    healthTtl.value = String(health.conclusionTtlMs ?? 600000);
+    healthBatch.value = String(health.batchSize ?? 4);
+    healthMinBatch.value = String(health.minBatchSize ?? 1);
+  }
+
+  function markHealthDirty() {
+    state.healthDirty = true;
+    healthNote.textContent = '有未保存的修改';
+  }
+
+  async function saveHealth() {
+    try {
+      const batchSize = retryInt(healthBatch.value, '批量上限', 1, 32);
+      const minBatchSize = retryInt(healthMinBatch.value, '批量下限', 1, 32);
+      if (minBatchSize > batchSize) {
+        throw new Error('批量下限不能大于批量上限');
+      }
+      const payload = {
+        enabled: healthEnabled.checked,
+        adaptiveBatch: healthAdaptive.checked,
+        intervalMs: retryInt(healthInterval.value, '探活间隔', 1000, 86400000),
+        timeoutMs: retryInt(healthTimeout.value, '探活超时', 100, 600000),
+        conclusionTtlMs: retryInt(healthTtl.value, '结论有效期', 1000, 86400000),
+        batchSize,
+        minBatchSize,
+      };
+      healthSaveBtn.disabled = true;
+      const response = await fetch('/admin/api/health', {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${state.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (response.status === 401) {
+        setLoggedIn(false);
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(body?.error?.message || `保存失败（HTTP ${response.status}）`);
+      }
+      state.healthDirty = false;
+      showToast('探活设置已保存并热加载');
+      await refresh();
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      healthSaveBtn.disabled = !state.healthEditable;
     }
   }
 
@@ -2213,16 +2353,29 @@
         if (error instanceof AuthError) throw error;
         return null;
       });
-      const [overview, requests, models, channelData, questionData, retryData, privacyData] =
-        await Promise.all([
-          api(`/admin/api/overview?range=${encodeURIComponent(range)}`),
-          api(`/admin/api/requests?range=${encodeURIComponent(range)}&limit=100`),
-          api('/admin/api/models'),
-          api('/admin/api/channels'),
-          api('/admin/api/questions'),
-          retryRequest,
-          privacyRequest,
-        ]);
+      const healthRequest = api('/admin/api/health').catch((error) => {
+        if (error instanceof AuthError) throw error;
+        return null;
+      });
+      const [
+        overview,
+        requests,
+        models,
+        channelData,
+        questionData,
+        retryData,
+        healthData,
+        privacyData,
+      ] = await Promise.all([
+        api(`/admin/api/overview?range=${encodeURIComponent(range)}`),
+        api(`/admin/api/requests?range=${encodeURIComponent(range)}&limit=100`),
+        api('/admin/api/models'),
+        api('/admin/api/channels'),
+        api('/admin/api/questions'),
+        retryRequest,
+        healthRequest,
+        privacyRequest,
+      ]);
       renderOverview(overview);
       renderRequests(requests.requests || []);
       renderModels(models.models || []);
@@ -2234,6 +2387,13 @@
         state.retryEditable = false;
         retrySaveBtn.disabled = true;
         retryNote.textContent = '当前运行版本不支持重试设置，重启网关后可用';
+      }
+      if (healthData) {
+        renderHealth(healthData);
+      } else {
+        state.healthEditable = false;
+        healthSaveBtn.disabled = true;
+        healthNote.textContent = '当前运行版本不支持探活设置，重启网关后可用';
       }
       if (privacyData) {
         renderPrivacy(privacyData);
@@ -2309,12 +2469,29 @@
     retryMaxDelay,
     retryJitter,
     retryTotal,
+    retryContinuation,
+    retryContinuationMax,
+    retryContinuationWindow,
   ]) {
     node.addEventListener('input', markRetryDirty);
     node.addEventListener('change', markRetryDirty);
   }
   retryCategoriesEl.addEventListener('change', markRetryDirty);
   retrySaveBtn.addEventListener('click', () => void saveRetry());
+
+  for (const node of [
+    healthEnabled,
+    healthAdaptive,
+    healthInterval,
+    healthTimeout,
+    healthTtl,
+    healthBatch,
+    healthMinBatch,
+  ]) {
+    node.addEventListener('input', markHealthDirty);
+    node.addEventListener('change', markHealthDirty);
+  }
+  healthSaveBtn.addEventListener('click', () => void saveHealth());
 
   for (const node of [
     privacyMode,
@@ -2469,6 +2646,14 @@
     } finally {
       button.disabled = false;
     }
+  });
+
+  channelsBody.addEventListener('change', (event) => {
+    const input = event.target.closest('input[data-channel-action="toggle"]');
+    if (!input) return;
+    const id = input.dataset.channelId;
+    if (!id) return;
+    void toggleChannelEnabled(id, input.checked, input);
   });
 
   channelsBody.addEventListener('click', (event) => {

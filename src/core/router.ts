@@ -9,8 +9,10 @@ import type {
   CooldownConfig,
   ModelConfig,
   ModelPricing,
+  ProviderConfig,
   RetryCategory,
   RetryPolicyConfig,
+  StreamContinuationConfig,
 } from '../config.js';
 import { ClientAbortError, GatewayError, UpstreamError, isAbortError, type FailureCategory } from '../errors.js';
 import { log } from '../logger.js';
@@ -103,11 +105,74 @@ export interface StreamOutcome {
   first: StreamEvent;
   events: AsyncGenerator<StreamEvent, void, void>;
   providerId: string;
+  providerType: ProviderConfig['type'];
   keyLabel: string;
   upstreamModel: string;
   pricing?: ModelPricing;
   attempts: number;
   ttfbMs: number;
+}
+
+interface ContinuationTracker {
+  /** 已经发给客户端的正文（去重比对基准）。 */
+  text: string;
+  sawToolCall: boolean;
+  sawFinish: boolean;
+  attempts: number;
+}
+
+const CONTINUATION_TOOL_ID = 'call_code2api_continue';
+const CONTINUATION_TOOL_NAME = '__code2api_continue';
+
+/**
+ * 续写流可能把已输出内容重说一遍（甚至从中间某点开始）。
+ * 只裁掉与已知文本确实重合的部分；完全新内容原样放出。
+ */
+function stripKnownPrefix(delta: string, known: string, window: number): string {
+  if (!known || !delta) return delta;
+  if (known.startsWith(delta)) return '';
+  if (delta.startsWith(known)) return delta.slice(known.length);
+  const max = Math.min(known.length, delta.length, Math.max(0, window));
+  for (let n = max; n > 0; n -= 1) {
+    if (delta.startsWith(known.slice(known.length - n))) return delta.slice(n);
+  }
+  return delta;
+}
+
+/**
+ * 续写请求：把已输出正文装进一次内部工具调用，再补一个空工具结果。
+ * 模型看到「自己刚调用了携带这些文字的工具」，会从断点继续；
+ * 同时屏蔽调用方工具，避免续写时又发起新的工具调用。
+ */
+function buildContinuationRequest(
+  request: CanonicalRequest,
+  emittedText: string,
+): CanonicalRequest {
+  return {
+    ...request,
+    messages: [
+      ...request.messages,
+      {
+        role: 'assistant',
+        parts: [
+          {
+            type: 'tool_call',
+            id: CONTINUATION_TOOL_ID,
+            name: CONTINUATION_TOOL_NAME,
+            argumentsJson: JSON.stringify({ text: emittedText }),
+          },
+        ],
+      },
+      {
+        role: 'tool',
+        parts: [
+          { type: 'tool_result', toolCallId: CONTINUATION_TOOL_ID, content: [] },
+        ],
+      },
+    ],
+    tools: undefined,
+    toolChoice: undefined,
+  };
 }
 
 export interface AttemptFailureInfo {
@@ -182,6 +247,7 @@ export class Router {
     modelId: string,
     requires?: CapabilityRequirement,
     estimatedTokens?: number,
+    filter?: (entry: ModelEntry) => boolean,
   ): Candidate[] {
     const allEntries: ModelEntry[] = this.registry.candidates(modelId);
     const enabledEntries = allEntries.filter((entry) => entry.provider.enabled);
@@ -218,10 +284,19 @@ export class Router {
       });
     }
 
+    const scoped = filter ? entries.filter((entry) => filter(entry)) : entries;
+    if (filter && scoped.length === 0) {
+      throw new GatewayError(`模型 ${modelId} 没有可续写的渠道`, {
+        status: 503,
+        type: 'no_available_channel',
+        code: 'model_unavailable',
+      });
+    }
+
     const capable =
       requires && (requires.tools || requires.vision || requires.reasoning)
-        ? entries.filter((entry) => satisfiesCapabilities(entry.model, requires))
-        : entries;
+        ? scoped.filter((entry) => satisfiesCapabilities(entry.model, requires))
+        : scoped;
     if (capable.length === 0) {
       throw new GatewayError(
         `模型 ${modelId} 没有支持所需能力（${describeRequirements(requires ?? {})}）的渠道`,
@@ -475,6 +550,7 @@ export class Router {
     estimatedTokens: number,
     signal: AbortSignal,
     attempt: (candidate: Candidate, attempts: number) => Promise<T>,
+    filter?: (entry: ModelEntry) => boolean,
   ): Promise<{ result: T; attempts: number }> {
     let last: { candidate: Candidate; error: UpstreamError } | null = null;
     let attempts = 0;
@@ -485,7 +561,7 @@ export class Router {
     for (;;) {
       let candidates: Candidate[];
       try {
-        candidates = this.buildCandidates(modelId, requires, estimatedTokens);
+        candidates = this.buildCandidates(modelId, requires, estimatedTokens, filter);
       } catch (error) {
         if (error instanceof GatewayError && error.code === 'channels_cooling') {
           const delay = this.coolingDelay(error, retries, startedAt);
@@ -582,9 +658,10 @@ export class Router {
     return result;
   }
 
-  async openStream(
+  private async openStreamAttempt(
     request: CanonicalRequest,
     signal: AbortSignal,
+    filter?: (entry: ModelEntry) => boolean,
   ): Promise<StreamOutcome> {
     const modelId = this.resolveRequestedModel(request.model);
     const estimatedTokens =
@@ -626,6 +703,7 @@ export class Router {
             first,
             events,
             providerId: candidate.provider.id,
+            providerType: candidate.provider.type,
             keyLabel: candidate.key.label,
             upstreamModel: candidate.model.upstream,
             pricing: candidate.model.pricing,
@@ -643,7 +721,120 @@ export class Router {
           throw error;
         }
       },
+      filter,
     );
     return result;
+  }
+
+  async openStream(
+    request: CanonicalRequest,
+    signal: AbortSignal,
+  ): Promise<StreamOutcome> {
+    const outcome = await this.openStreamAttempt(request, signal);
+    const cfg = this.retryPolicy.streamContinuation;
+    if (!cfg?.enabled || cfg.maxContinuations <= 0) return outcome;
+    // CLI 桥接渠道只吃 user/system 文本，工具调用式续写无法还原上下文。
+    if (outcome.providerType !== 'openai-compatible') return outcome;
+    const initial = outcome.events;
+    outcome.events = this.withContinuation(request, outcome, initial, signal, cfg);
+    return outcome;
+  }
+
+  private continuableError(
+    error: unknown,
+    tracker: ContinuationTracker,
+    cfg: StreamContinuationConfig,
+    signal: AbortSignal,
+  ): UpstreamError | null {
+    if (signal.aborted || isAbortError(error)) return null;
+    if (!(error instanceof UpstreamError)) return null;
+    if (
+      error.category === 'cancelled' ||
+      error.category === 'bad_request' ||
+      error.category === 'auth' ||
+      error.category === 'model_not_found' ||
+      error.category === 'payment'
+    ) {
+      return null;
+    }
+    if (tracker.sawFinish || tracker.sawToolCall) return null;
+    // 没有任何正文时续写会从零重来，交给普通错误路径。
+    if (tracker.text.length === 0) return null;
+    if (tracker.attempts >= cfg.maxContinuations) return null;
+    return error;
+  }
+
+  private async *withContinuation(
+    request: CanonicalRequest,
+    outcome: StreamOutcome,
+    initial: AsyncGenerator<StreamEvent, void, void>,
+    signal: AbortSignal,
+    cfg: StreamContinuationConfig,
+  ): AsyncGenerator<StreamEvent, void, void> {
+    const tracker: ContinuationTracker = {
+      text: '',
+      sawToolCall: false,
+      sawFinish: false,
+      attempts: 0,
+    };
+    let source = initial;
+    let continuation = false;
+
+    for (;;) {
+      try {
+        for await (let event of source) {
+          if (event.type === 'text_delta') {
+            const text = continuation
+              ? stripKnownPrefix(event.text, tracker.text, cfg.overlapWindow)
+              : event.text;
+            if (!text) continue;
+            tracker.text += text;
+            if (text !== event.text) event = { type: 'text_delta', text };
+            yield event;
+            continue;
+          }
+          if (event.type === 'tool_call_delta') {
+            tracker.sawToolCall = true;
+            // 续写请求已屏蔽调用方工具，续写流里的工具增量一律丢弃。
+            if (continuation) continue;
+            yield event;
+            continue;
+          }
+          if (event.type === 'finish') tracker.sawFinish = true;
+          yield event;
+        }
+        return;
+      } catch (error) {
+        // 已经收到终止帧，后面的关闭/清理错误不应再污染客户端。
+        if (tracker.sawFinish) return;
+        const upErr = this.continuableError(error, tracker, cfg, signal);
+        if (!upErr) throw error;
+        const contRequest = buildContinuationRequest(request, tracker.text);
+        tracker.attempts += 1;
+        log.warn(
+          `模型 ${request.model} 流式中断（${upErr.category}），尝试续写 ` +
+            `${tracker.attempts}/${cfg.maxContinuations}`,
+        );
+        let next: StreamOutcome;
+        try {
+          next = await this.openStreamAttempt(
+            contRequest,
+            signal,
+            (entry) => entry.provider.type === 'openai-compatible',
+          );
+        } catch (contError) {
+          log.warn(`续写失败：${(contError as Error).message}`);
+          throw error;
+        }
+        outcome.attempts += next.attempts;
+        outcome.providerId = next.providerId;
+        outcome.providerType = next.providerType;
+        outcome.keyLabel = next.keyLabel;
+        outcome.upstreamModel = next.upstreamModel;
+        outcome.pricing = next.pricing;
+        source = next.events;
+        continuation = true;
+      }
+    }
   }
 }

@@ -207,6 +207,36 @@ providers:
     );
     assert.ok(keepaliveChat);
     assert.ok(keepaliveChat?.auth.includes('key-b'));
+
+    const healthHeaders = {
+      authorization: `Bearer ${harness.adminToken}`,
+      'content-type': 'application/json',
+    };
+    const healthBefore = await fetch(`${harness.base}/admin/api/health`, {
+      headers: healthHeaders,
+    }).then((r) => r.json());
+    assert.equal(healthBefore.health.conclusionTtlMs, 600000);
+
+    const healthSave = await fetch(`${harness.base}/admin/api/health`, {
+      method: 'PUT',
+      headers: healthHeaders,
+      body: JSON.stringify({
+        enabled: true,
+        intervalMs: 3600000,
+        timeoutMs: 5000,
+        conclusionTtlMs: 120000,
+        adaptiveBatch: false,
+        batchSize: 2,
+        minBatchSize: 1,
+      }),
+    });
+    assert.equal(healthSave.status, 200);
+    const healthAfter = await fetch(`${harness.base}/admin/api/health`, {
+      headers: healthHeaders,
+    }).then((r) => r.json());
+    assert.equal(healthAfter.health.conclusionTtlMs, 120000);
+    assert.equal(healthAfter.health.adaptiveBatch, false);
+    assert.equal(healthAfter.health.batchSize, 2);
   } finally {
     await harness.close();
     await fake.close();

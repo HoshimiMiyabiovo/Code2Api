@@ -166,6 +166,10 @@ const channelInputSchema = z.object({
   models: z.array(modelInputSchema).default([]),
 });
 
+const channelEnabledInputSchema = z.object({
+  enabled: z.boolean(),
+});
+
 const retryInputSchema = z.object({
   enabled: z.boolean(),
   maxRetries: z.number().int().min(0).max(20),
@@ -175,7 +179,28 @@ const retryInputSchema = z.object({
   retryOn: z.array(z.enum(RETRY_CATEGORIES)),
   respectRetryAfter: z.boolean(),
   maxTotalWaitMs: z.number().int().min(1).max(3600000),
+  streamContinuation: z
+    .object({
+      enabled: z.boolean(),
+      maxContinuations: z.number().int().min(0).max(5),
+      overlapWindow: z.number().int().min(0).max(8192),
+    })
+    .optional(),
 });
+
+const healthInputSchema = z
+  .object({
+    enabled: z.boolean(),
+    intervalMs: z.number().int().min(1000).max(86400000),
+    timeoutMs: z.number().int().min(100).max(600000),
+    conclusionTtlMs: z.number().int().min(1000).max(86400000),
+    adaptiveBatch: z.boolean(),
+    batchSize: z.number().int().min(1).max(32),
+    minBatchSize: z.number().int().min(1).max(32),
+  })
+  .refine((v) => v.minBatchSize <= v.batchSize, {
+    message: '最小批量不能大于批量上限',
+  });
 
 const privacyInputSchema = z.object({
   mode: z.enum(['off', 'audit', 'token']),
@@ -190,7 +215,9 @@ const privacyInputSchema = z.object({
 });
 
 export type ChannelInput = z.infer<typeof channelInputSchema>;
+export type ChannelEnabledInput = z.infer<typeof channelEnabledInputSchema>;
 export type RetryInput = z.infer<typeof retryInputSchema>;
+export type HealthInput = z.infer<typeof healthInputSchema>;
 export type PrivacyInput = z.infer<typeof privacyInputSchema>;
 type KeyInput = z.infer<typeof keyInputSchema>;
 type ModelInput = z.infer<typeof modelInputSchema>;
@@ -227,6 +254,14 @@ export function parseChannelInput(raw: unknown): ChannelInput {
   return result.data;
 }
 
+export function parseChannelEnabledInput(raw: unknown): ChannelEnabledInput {
+  const result = channelEnabledInputSchema.safeParse(raw);
+  if (!result.success) {
+    bad('渠道开关参数校验失败：enabled 必须是布尔值');
+  }
+  return result.data;
+}
+
 export function parseRetryInput(raw: unknown): RetryInput {
   const result = retryInputSchema.safeParse(raw);
   if (!result.success) {
@@ -237,6 +272,17 @@ export function parseRetryInput(raw: unknown): RetryInput {
   }
   if (result.data.maxDelayMs < result.data.initialDelayMs) {
     bad('重试配置校验失败：maxDelayMs 不能小于 initialDelayMs');
+  }
+  return result.data;
+}
+
+export function parseHealthInput(raw: unknown): HealthInput {
+  const result = healthInputSchema.safeParse(raw);
+  if (!result.success) {
+    const details = result.error.issues
+      .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+      .join('；');
+    bad(`探活配置校验失败：${details}`);
   }
   return result.data;
 }
@@ -859,12 +905,40 @@ export function deleteChannel(configPath: string, id: string): Promise<SaveChann
   });
 }
 
+/**
+ * 只切换渠道的 enabled 开关：列表页快速启停，不经过完整渠道表单，
+ * 避免把密钥/模型等字段重新拼装一遍。写盘后由调用方热加载，
+ * 停用会关闭该渠道的适配器，桥接类渠道的本地进程（如 kilo.exe）随之停止。
+ */
+export function setChannelEnabled(
+  configPath: string,
+  id: string,
+  enabled: boolean,
+): Promise<SaveChannelResult> {
+  return exclusive(() => {
+    const { doc, config } = readConfigDocument(configPath);
+    const existing = config.providers.find((provider) => provider.id === id);
+    if (!existing) {
+      bad(`渠道 ${id} 不存在`, 404, 'not_found');
+    }
+    if (existing.enabled === enabled) {
+      return { config, warnings: collectWarnings(config) };
+    }
+    const providers: ProviderConfig[] = config.providers.map((provider) =>
+      provider.id === id ? ({ ...provider, enabled } as ProviderConfig) : provider,
+    );
+    const nextConfig = persistProviders(configPath, doc, providers);
+    return { config: nextConfig, warnings: collectWarnings(nextConfig) };
+  });
+}
+
 export function updateRetryPolicy(
   configPath: string,
   input: RetryInput,
 ): Promise<SaveChannelResult> {
   return exclusive(() => {
-    const { doc } = readConfigDocument(configPath);
+    const { doc, config } = readConfigDocument(configPath);
+    const continuation = input.streamContinuation ?? config.routing.retry.streamContinuation;
     const retryRaw = {
       enabled: input.enabled,
       max_retries: input.maxRetries,
@@ -874,6 +948,11 @@ export function updateRetryPolicy(
       retry_on: input.retryOn,
       respect_retry_after: input.respectRetryAfter,
       max_total_wait_ms: input.maxTotalWaitMs,
+      stream_continuation: {
+        enabled: continuation.enabled,
+        max_continuations: continuation.maxContinuations,
+        overlap_window: continuation.overlapWindow,
+      },
     };
     const baseRaw = doc.toJS() as Record<string, unknown>;
     const routingRaw =
@@ -889,6 +968,33 @@ export function updateRetryPolicy(
       bad((error as Error).message, 400, 'config_invalid');
     }
     doc.setIn(['routing', 'retry'], retryRaw);
+    const nextConfig = writeConfigDocument(configPath, doc);
+    return { config: nextConfig, warnings: collectWarnings(nextConfig) };
+  });
+}
+
+export function updateHealthPolicy(
+  configPath: string,
+  input: HealthInput,
+): Promise<SaveChannelResult> {
+  return exclusive(() => {
+    const { doc } = readConfigDocument(configPath);
+    const healthRaw = {
+      enabled: input.enabled,
+      interval_ms: input.intervalMs,
+      timeout_ms: input.timeoutMs,
+      conclusion_ttl_ms: input.conclusionTtlMs,
+      adaptive_batch: input.adaptiveBatch,
+      batch_size: input.batchSize,
+      min_batch_size: input.minBatchSize,
+    };
+    const baseRaw = doc.toJS() as Record<string, unknown>;
+    try {
+      parseConfig({ ...baseRaw, health: healthRaw });
+    } catch (error) {
+      bad((error as Error).message, 400, 'config_invalid');
+    }
+    doc.set('health', healthRaw);
     const nextConfig = writeConfigDocument(configPath, doc);
     return { config: nextConfig, warnings: collectWarnings(nextConfig) };
   });
