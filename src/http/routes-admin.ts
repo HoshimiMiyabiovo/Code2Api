@@ -132,6 +132,24 @@ function channelView(
       config.type === 'openai-compatible' ? config.sessionHeader ?? null : null,
     modelPrefixes:
       config.type === 'openai-compatible' ? config.modelPrefixes ?? null : null,
+    // 额度探针配置（不含 headers，避免把自定义鉴权头回传到浏览器）。
+    quota:
+      config.type === 'openai-compatible' && config.quota
+        ? {
+            enabled: config.quota.enabled,
+            url: config.quota.url,
+            intervalMs: config.quota.intervalMs,
+            timeoutMs: config.quota.timeoutMs,
+            windows: config.quota.windows.map((window) => ({
+              key: window.key,
+              label: window.label ?? null,
+              usedPercentPath: window.usedPercentPath ?? null,
+              remainingPercentPath: window.remainingPercentPath ?? null,
+              resetAtPath: window.resetAtPath ?? null,
+              statusPath: window.statusPath ?? null,
+            })),
+          }
+        : null,
     opencode:
       config.type === 'opencode'
         ? {

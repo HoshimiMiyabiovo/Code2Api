@@ -8,6 +8,7 @@ import {
   type ModelConfig,
   type ModelPricing,
   type ProviderConfig,
+  type QuotaConfig,
   type QoderProviderConfig,
   type ResolvedConfig,
   type Timeouts,
@@ -162,6 +163,32 @@ const channelInputSchema = z.object({
   firstByteTimeoutMs: z.number().int().min(0).max(86400000).optional(),
   streamHeartbeatMs: z.number().int().min(0).max(3600000).optional(),
   eventDebugFrames: z.number().int().min(0).max(1000).optional(),
+  quota: z
+    .object({
+      enabled: z.boolean().default(true),
+      url: z.string().trim().url('额度接口必须是完整 URL').max(2048),
+      intervalMs: z.number().int().min(1000).max(86400000).default(60000),
+      timeoutMs: z.number().int().min(100).max(600000).default(10000),
+      windows: z
+        .array(
+          z
+            .object({
+              key: z.string().trim().min(1).max(32),
+              label: z.string().trim().min(1).max(32).optional(),
+              usedPercentPath: z.string().trim().min(1).max(256).optional(),
+              remainingPercentPath: z.string().trim().min(1).max(256).optional(),
+              resetAtPath: z.string().trim().min(1).max(256).optional(),
+              statusPath: z.string().trim().min(1).max(256).optional(),
+            })
+            .refine(
+              (window) => Boolean(window.usedPercentPath || window.remainingPercentPath),
+              { message: '额度窗口需要「已用百分比路径」或「剩余百分比路径」' },
+            ),
+        )
+        .max(8)
+        .default([]),
+    })
+    .optional(),
   keys: z.array(keyInputSchema).default([]),
   models: z.array(modelInputSchema).default([]),
 });
@@ -582,9 +609,38 @@ export function buildProvider(input: ChannelInput, existing?: ProviderConfig): P
         ? input.reasoningOffField || undefined
         : existingOa?.reasoningOffField,
     reasoningBudgetField: existingOa?.reasoningBudgetField,
-    quota: existingOa?.quota,
+    quota:
+      input.quota !== undefined ? quotaFromInput(input.quota, existingOa?.quota) : existingOa?.quota,
     keepalive: existingOa?.keepalive,
     keys,
+  };
+}
+
+/**
+ * 面板提交的额度探针配置 → 运行时配置。
+ * headers 与老的单窗口路径面板不编辑，保存时沿用原值，避免静默丢配置。
+ */
+function quotaFromInput(
+  input: NonNullable<ChannelInput['quota']>,
+  existing: QuotaConfig | undefined,
+): QuotaConfig {
+  return {
+    enabled: input.enabled,
+    url: input.url,
+    intervalMs: input.intervalMs,
+    timeoutMs: input.timeoutMs,
+    headers: existing?.headers ?? {},
+    remainingPath: existing?.remainingPath,
+    resetAtPath: existing?.resetAtPath,
+    statusPath: existing?.statusPath,
+    windows: input.windows.map((window) => ({
+      key: window.key,
+      label: window.label,
+      usedPercentPath: window.usedPercentPath,
+      remainingPercentPath: window.remainingPercentPath,
+      resetAtPath: window.resetAtPath,
+      statusPath: window.statusPath,
+    })),
   };
 }
 
@@ -663,6 +719,22 @@ function providerToRaw(provider: ProviderConfig): Record<string, unknown> {
           : {}),
         ...(provider.quota.statusPath
           ? { status_path: provider.quota.statusPath }
+          : {}),
+        ...(provider.quota.windows.length > 0
+          ? {
+              windows: provider.quota.windows.map((window) => ({
+                key: window.key,
+                ...(window.label ? { label: window.label } : {}),
+                ...(window.usedPercentPath
+                  ? { used_percent_path: window.usedPercentPath }
+                  : {}),
+                ...(window.remainingPercentPath
+                  ? { remaining_percent_path: window.remainingPercentPath }
+                  : {}),
+                ...(window.resetAtPath ? { reset_at_path: window.resetAtPath } : {}),
+                ...(window.statusPath ? { status_path: window.statusPath } : {}),
+              })),
+            }
           : {}),
       };
     }

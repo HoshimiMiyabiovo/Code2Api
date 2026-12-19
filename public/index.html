@@ -478,6 +478,30 @@
         <div id="keys-editor" class="stack"></div>
       </div>
 
+      <div class="form-section openai-only">
+        <div class="section-head">
+          <h3>额度探针 <span class="muted">可选</span></h3>
+          <div class="section-actions">
+            <button id="ch-quota-preset" type="button" class="mini">填入 OpenCode Go 额度预设</button>
+            <button id="ch-add-quota-window" type="button" class="mini">添加窗口</button>
+          </div>
+        </div>
+        <div class="form-grid">
+          <label class="check-row span-2"><input id="ch-quota-enabled" type="checkbox">定时查询额度接口（只发 GET，不消耗模型额度）</label>
+          <label class="span-2">额度接口 URL
+            <input id="ch-quota-url" autocomplete="off" placeholder="https://opencode.ai/inference/go/v1/usage">
+          </label>
+          <label>查询间隔（秒）
+            <input id="ch-quota-interval-sec" type="number" min="1" value="60">
+          </label>
+          <label>超时（秒）
+            <input id="ch-quota-timeout-sec" type="number" min="1" value="10">
+          </label>
+        </div>
+        <p class="muted">窗口用 JSON 路径取百分比：上游给「已用」就填已用路径（如 usage.weekly.percent），探针换算成剩余；面板与路由都按最紧的那个窗口判断。</p>
+        <div id="quota-windows-editor" class="stack"></div>
+      </div>
+
       <div class="form-section">
         <div class="section-head">
           <h3>模型 <span id="model-count" class="muted"></span></h3>

@@ -69,15 +69,34 @@ export interface MockProviderConfig extends ProviderBase {
   type: 'mock';
 }
 
+/**
+ * 一个额度窗口（如 OpenCode Go 的 5 小时 / 每周 / 每月）。
+ * usedPercentPath 指向「已用」百分比（上游语义），探针负责换算成剩余；
+ * remainingPercentPath 表示该值已经是剩余百分比。
+ */
+export interface QuotaWindowConfig {
+  /** 窗口标识，出现在快照与面板里，如 rolling / weekly / monthly。 */
+  key: string;
+  /** 展示名，缺省用 key。 */
+  label?: string;
+  usedPercentPath?: string;
+  remainingPercentPath?: string;
+  resetAtPath?: string;
+  statusPath?: string;
+}
+
 export interface QuotaConfig {
   enabled: boolean;
   url: string;
   intervalMs: number;
   timeoutMs: number;
   headers: Record<string, string>;
+  /** 单窗口兼容字段：值即剩余百分比。 */
   remainingPath?: string;
   resetAtPath?: string;
   statusPath?: string;
+  /** 多窗口；非空时优先于上面的单窗口字段。 */
+  windows: QuotaWindowConfig[];
 }
 
 export interface KeepaliveConfig {
@@ -392,6 +411,19 @@ const mockProviderSchema = z.object({
   type: z.literal('mock'),
 });
 
+const quotaWindowSchema = z
+  .object({
+    key: z.string().trim().min(1).max(32),
+    label: z.string().trim().min(1).max(32).optional(),
+    used_percent_path: z.string().trim().min(1).optional(),
+    remaining_percent_path: z.string().trim().min(1).optional(),
+    reset_at_path: z.string().trim().min(1).optional(),
+    status_path: z.string().trim().min(1).optional(),
+  })
+  .refine((window) => Boolean(window.used_percent_path || window.remaining_percent_path), {
+    message: '额度窗口需要 used_percent_path 或 remaining_percent_path',
+  });
+
 const quotaSchema = z
   .object({
     enabled: z.boolean().default(true),
@@ -402,6 +434,7 @@ const quotaSchema = z
     remaining_path: z.string().min(1).optional(),
     reset_at_path: z.string().min(1).optional(),
     status_path: z.string().min(1).optional(),
+    windows: z.array(quotaWindowSchema).max(8).default([]),
   })
   .optional();
 
@@ -882,6 +915,14 @@ export function parseConfig(raw: unknown): ResolvedConfig {
             remainingPath: p.quota.remaining_path,
             resetAtPath: p.quota.reset_at_path,
             statusPath: p.quota.status_path,
+            windows: p.quota.windows.map((window) => ({
+              key: window.key,
+              label: window.label,
+              usedPercentPath: window.used_percent_path,
+              remainingPercentPath: window.remaining_percent_path,
+              resetAtPath: window.reset_at_path,
+              statusPath: window.status_path,
+            })),
           }
         : undefined,
       keepalive: p.keepalive

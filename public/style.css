@@ -856,6 +856,24 @@ button:disabled {
   flex: 1 1 auto;
 }
 
+.quota-window-row input {
+  flex: 1 1 130px;
+  min-width: 110px;
+}
+
+.quota-window-row .qw-key {
+  flex: 0 1 110px;
+}
+
+.quota-window-row .qw-label {
+  flex: 0 1 110px;
+}
+
+.quota-window-row .qw-used,
+.quota-window-row .qw-remaining {
+  flex: 1 1 200px;
+}
+
 .model-picker-row {
   display: flex;
   align-items: center;

@@ -122,7 +122,7 @@ OpenCode Go 示例：
 ## 监控与数据
 
 - 探活：定时探测 HTTP 渠道 `/models`；结论超过 `health.conclusion_ttl_ms` 后回到「未探测」，不再参与路由。探活/额度轮询按 `health.batch_size` 分批，并按上一批 429/402 比例自动收缩并发。
-- 额度：可按配置轮询渠道额度接口，并在面板展示剩余额度。
+- 额度：可按配置轮询渠道额度接口并在面板展示剩余额度；支持多窗口（`quota.windows`，如 OpenCode Go 订阅的 5 小时 / 每周 / 每月——上游给的是「已用」百分比，用 `used_percent_path` 填写后网关换算成剩余），路由与面板都按最紧的那个窗口判断。OpenCode Go 的额度接口是 `GET https://opencode.ai/inference/go/v1/usage`（只读窗口用量，不消耗模型额度），面板渠道表单「额度探针」可一键填入三窗口预设。
 - 保活：可配置闲置时段的小额调用，降低额度窗口重置风险。
 - 统计：请求、token、费用、延迟、首字节、错误均写入 SQLite；支持面板按时间范围查看。
 - 导出：`GET /admin/api/export` 导出数据库（`VACUUM INTO`）。

@@ -10,6 +10,8 @@
     channelsEditable: false,
     secretStorage: { available: false, backend: '' },
     editingChannelId: null,
+    // 编辑既有渠道时保留原额度 URL：只取消勾选也能把 enabled=false 写回去。
+    editingQuotaUrl: '',
     editingModels: [],
     selectedModelIndex: 0,
     probedModels: [],
@@ -55,6 +57,7 @@
   const upstreamOptions = $('#upstream-options');
   const modelPrefixesRow = $('#ch-model-prefixes-row');
   const modelPrefixesInput = $('#ch-model-prefixes');
+  const quotaWindowsEditor = $('#quota-windows-editor');
   const questionsPanel = $('#questions-panel');
   const questionsList = $('#questions-list');
   const retryNote = $('#retry-note');
@@ -521,14 +524,25 @@
               : 'idle';
         const extras = el('div', 'muted');
         extras.append(chip(healthLabel, healthTone));
-        if (monitoring.quota?.remainingPercent !== undefined) {
+        const quota = monitoring.quota;
+        if (quota?.windows?.length) {
+          // 多窗口（如 OpenCode Go 的 5 小时 / 每周 / 每月）：逐个列剩余，最紧的窗口同时决定路由。
+          const parts = quota.windows.map((window) => {
+            const name = window.label || window.key;
+            const value =
+              window.remainingPercent === undefined
+                ? '—'
+                : `${Math.round(window.remainingPercent)}%`;
+            const limited = window.status && window.status !== 'ok' ? '（已限流）' : '';
+            return `${name} ${value}${limited}`;
+          });
+          extras.append(el('span', 'key-stats', ` 额度 ${parts.join(' · ')}`));
+        } else if (quota?.remainingPercent !== undefined) {
           extras.append(
-            el(
-              'span',
-              'key-stats',
-              ` 额度 ${Math.round(monitoring.quota.remainingPercent)}%`,
-            ),
+            el('span', 'key-stats', ` 额度 ${Math.round(quota.remainingPercent)}%`),
           );
+        } else if (quota?.error) {
+          extras.append(chip('额度查询失败', 'bad'));
         }
         if (monitoring.keepalive) {
           extras.append(
@@ -1078,6 +1092,89 @@
     keysEditor.append(row);
   }
 
+  /** 一个额度窗口行：key/label + 已用%路径 / 剩余%路径 / 重置时间 / 状态路径。 */
+  function addQuotaWindowRow(window) {
+    const row = el('div', 'editor-row quota-window-row');
+    const field = (cls, placeholder, value) => {
+      const input = el('input', cls);
+      input.placeholder = placeholder;
+      input.autocomplete = 'off';
+      input.value = value ?? '';
+      return input;
+    };
+    row.append(field('qw-key', 'key（如 weekly）', window?.key));
+    row.append(field('qw-label', '展示名（如 每周）', window?.label));
+    row.append(field('qw-used', '已用%路径 如 usage.weekly.percent', window?.usedPercentPath));
+    row.append(field('qw-remaining', '剩余%路径（与已用二选一）', window?.remainingPercentPath));
+    row.append(field('qw-reset', '重置时间路径', window?.resetAtPath));
+    row.append(field('qw-status', '状态路径', window?.statusPath));
+    const remove = el('button', 'mini danger', '移除');
+    remove.type = 'button';
+    remove.addEventListener('click', () => row.remove());
+    row.append(remove);
+    quotaWindowsEditor.append(row);
+  }
+
+  /** OpenCode Go 的三窗口预设：5 小时 / 每周 / 每月，上游给的是「已用」百分比。 */
+  function applyOpenCodeGoQuotaPreset() {
+    $('#ch-quota-enabled').checked = true;
+    $('#ch-quota-url').value = 'https://opencode.ai/inference/go/v1/usage';
+    $('#ch-quota-interval-sec').value = '60';
+    $('#ch-quota-timeout-sec').value = '15';
+    quotaWindowsEditor.replaceChildren();
+    for (const [key, label] of [
+      ['rolling', '5h'],
+      ['weekly', '每周'],
+      ['monthly', '每月'],
+    ]) {
+      addQuotaWindowRow({
+        key,
+        label,
+        usedPercentPath: `usage.${key}.percent`,
+        resetAtPath: `usage.${key}.resetsAt`,
+        statusPath: `usage.${key}.status`,
+      });
+    }
+  }
+
+  /** 收集额度探针表单；什么都没填且原来也没有配置时返回 undefined（不改动现有配置）。 */
+  function collectQuota() {
+    const enabled = $('#ch-quota-enabled').checked;
+    const url = $('#ch-quota-url').value.trim() || (state.editingQuotaUrl ?? '');
+    const windows = Array.from(quotaWindowsEditor.querySelectorAll('.quota-window-row'))
+      .map((row, index) => ({
+        key: row.querySelector('.qw-key').value.trim(),
+        label: row.querySelector('.qw-label').value.trim() || undefined,
+        usedPercentPath: row.querySelector('.qw-used').value.trim() || undefined,
+        remainingPercentPath: row.querySelector('.qw-remaining').value.trim() || undefined,
+        resetAtPath: row.querySelector('.qw-reset').value.trim() || undefined,
+        statusPath: row.querySelector('.qw-status').value.trim() || undefined,
+        index,
+      }))
+      .filter((window) => window.key || window.usedPercentPath || window.remainingPercentPath);
+    if (!enabled && !url && windows.length === 0) return undefined;
+    if (!url) throw new Error('额度探针需要填写额度接口 URL');
+    windows.forEach((window) => {
+      if (!window.key) throw new Error(`第 ${window.index + 1} 个额度窗口缺少 key`);
+      if (!window.usedPercentPath && !window.remainingPercentPath) {
+        throw new Error(`额度窗口 ${window.key} 需要已用%路径或剩余%路径`);
+      }
+    });
+    const intervalSeconds = readOptionalInteger(
+      $('#ch-quota-interval-sec').value,
+      '额度查询间隔秒',
+      1,
+    );
+    const timeoutSeconds = readOptionalInteger($('#ch-quota-timeout-sec').value, '额度查询超时秒', 1);
+    return {
+      enabled,
+      url,
+      intervalMs: (intervalSeconds ?? 60) * 1000,
+      timeoutMs: (timeoutSeconds ?? 10) * 1000,
+      windows: windows.map(({ index, ...window }) => window),
+    };
+  }
+
   function emptyModel() {
     return {
       id: '',
@@ -1386,6 +1483,15 @@
       .join('\n');
     $('#ch-qoder-mode').value = channel?.qoder?.mode ?? 'auto';
 
+    const quota = channel?.quota ?? null;
+    state.editingQuotaUrl = quota?.url ?? '';
+    $('#ch-quota-enabled').checked = quota ? quota.enabled !== false : false;
+    $('#ch-quota-url').value = quota?.url ?? '';
+    $('#ch-quota-interval-sec').value = String(Math.round((quota?.intervalMs ?? 60000) / 1000));
+    $('#ch-quota-timeout-sec').value = String(Math.round((quota?.timeoutMs ?? 10000) / 1000));
+    quotaWindowsEditor.replaceChildren();
+    for (const window of quota?.windows ?? []) addQuotaWindowRow(window);
+
     keysEditor.replaceChildren();
     if (channel) {
       for (const key of channel.keys) addExistingKeyRow(key);
@@ -1551,6 +1657,7 @@
       payload.modelsUrl = $('#ch-models-url').value.trim();
       payload.userAgent = $('#ch-user-agent').value.trim();
       payload.sessionHeader = $('#ch-session-header').value.trim();
+      payload.quota = collectQuota();
       payload.keys = collectKeys();
     } else if (type === 'opencode') {
       payload.flavor = $('#ch-flavor').value;
@@ -2583,7 +2690,14 @@
     if (!$('#ch-user-agent').value.trim()) {
       $('#ch-user-agent').value = 'code2api-gateway/1.0';
     }
+    // 顺手填好三窗口额度探针（只读订阅窗口用量，不消耗模型额度）。
+    applyOpenCodeGoQuotaPreset();
   });
+  $('#ch-quota-preset').addEventListener('click', () => {
+    applyOpenCodeGoQuotaPreset();
+    showToast('已填入 OpenCode Go 额度预设（5 小时 / 每周 / 每月）');
+  });
+  $('#ch-add-quota-window').addEventListener('click', () => addQuotaWindowRow(null));
   $('#ch-kilo-preset').addEventListener('click', () => {
     $('#ch-base-url').value = 'https://ai-gateway.kilo.ai/api/v1';
     $('#ch-models-url').value = '';

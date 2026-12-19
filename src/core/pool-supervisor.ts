@@ -1,7 +1,7 @@
 import type {
   CanonicalRequest,
 } from '../canonical.js';
-import type { OpenAIProviderConfig, ResolvedConfig } from '../config.js';
+import type { OpenAIProviderConfig, QuotaWindowConfig, ResolvedConfig } from '../config.js';
 import type { ModelConfig } from '../config.js';
 import { UpstreamError } from '../errors.js';
 import { log } from '../logger.js';
@@ -17,6 +17,15 @@ export interface HealthSnapshot {
   stale?: boolean;
 }
 
+export interface QuotaWindowSnapshot {
+  key: string;
+  label?: string;
+  /** 剩余百分比（0-100）。上游给「已用」时探针已换算成剩余。 */
+  remainingPercent?: number;
+  resetAt?: number;
+  status?: string;
+}
+
 export interface QuotaSnapshot {
   remainingPercent?: number;
   resetAt?: number;
@@ -25,6 +34,8 @@ export interface QuotaSnapshot {
   latencyMs?: number;
   httpStatus?: number;
   error?: string;
+  /** 多窗口额度（如 OpenCode Go 的 5 小时 / 每周 / 每月）；顶层字段指向最紧的那个窗口。 */
+  windows?: QuotaWindowSnapshot[];
 }
 
 export interface KeepaliveSnapshot {
@@ -64,7 +75,10 @@ function normalizePercent(value: unknown): number | undefined {
     return normalizePercent(Number(match[0]));
   }
   if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
-  const percent = value >= 0 && value <= 1 ? value * 100 : value;
+  // 0~1 开区间才按「小数占比」放大成百分比：边界值 0/1 必须按整数百分比处理——
+  // OpenCode Go usage 接口返回整数（percent: 1 = 已用 1%），此前 1 被误乘 100 变成
+  // 「已用 100%」→ 剩余 0%，面板显示 5h 0% 且 isExhausted 把整条渠道误判为耗尽。
+  const percent = value > 0 && value < 1 ? value * 100 : value;
   return Math.max(0, Math.min(100, percent));
 }
 
@@ -412,6 +426,29 @@ export class PoolSupervisor {
         });
         return throttled;
       }
+      const windows = quotaConfig.windows.map((window) => this.readQuotaWindow(json, window));
+      if (windows.length > 0) {
+        const tightest = windows.reduce<QuotaWindowSnapshot | undefined>((acc, window) => {
+          if (window.remainingPercent === undefined) return acc;
+          if (!acc || window.remainingPercent < (acc.remainingPercent ?? 101)) return window;
+          return acc;
+        }, undefined);
+        const remainingPercent = tightest?.remainingPercent;
+        const resetAt =
+          remainingPercent === 0
+            ? tightest?.resetAt ?? this.now() + quotaConfig.intervalMs
+            : tightest?.resetAt;
+        this.quota.set(provider.id, {
+          checkedAt: this.now(),
+          latencyMs,
+          httpStatus: response.status,
+          remainingPercent,
+          resetAt,
+          status: tightest?.status,
+          windows,
+        });
+        return false;
+      }
       const remainingRaw = quotaConfig.remainingPath
         ? getPath(json, quotaConfig.remainingPath)
         : firstDefined(json, [
@@ -460,6 +497,28 @@ export class PoolSupervisor {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * 读一个额度窗口：上游给「已用」百分比时换算成剩余，
+   * 保证 isExhausted / 面板口径始终是「剩多少」。
+   */
+  private readQuotaWindow(json: unknown, window: QuotaWindowConfig): QuotaWindowSnapshot {
+    const usedRaw = window.usedPercentPath ? getPath(json, window.usedPercentPath) : undefined;
+    const usedPercent = normalizePercent(usedRaw);
+    const remainingRaw =
+      usedPercent !== undefined
+        ? 100 - usedPercent
+        : window.remainingPercentPath
+          ? getPath(json, window.remainingPercentPath)
+          : undefined;
+    return {
+      key: window.key,
+      label: window.label,
+      remainingPercent: normalizePercent(remainingRaw),
+      resetAt: window.resetAtPath ? normalizeTimestamp(getPath(json, window.resetAtPath)) : undefined,
+      status: window.statusPath ? normalizeStatus(getPath(json, window.statusPath)) : undefined,
+    };
   }
 
   async runKeepaliveAll(force = false): Promise<void> {
